@@ -309,6 +309,7 @@ __asm__(".text\n"
         ".type plat_fiber_entry, @function\n"
         ".p2align 4\n"
         "plat_fiber_entry:\n"
+        "    andq $-16, %rsp\n"   // the ret left rsp at 8 mod 16; the System V call below needs it 16-aligned
         "    movq %r13, %rdi\n"
         "    callq *%r12\n"
         "    ud2\n"
