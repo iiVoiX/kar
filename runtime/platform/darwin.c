@@ -1608,3 +1608,8 @@ int plat_text_heavy;
 void plat_text_draw(uint8_t *rgba, int w, int h, int x, int y, int px, uint32_t rgb, const char *utf8, int center) {
     (void)rgba, (void)w, (void)h, (void)x, (void)y, (void)px, (void)rgb, (void)utf8, (void)center;
 }
+
+// Kirby diagnostics that only win32.c implements (KAR_WATCH_WRITE, the thread CPU and memory map reports): no-ops here.
+void plat_diag_watch_write(uint64_t lo, uint64_t len) { (void)lo, (void)len; }
+void plat_thread_cpu_report(void (*log)(const char *line)) { (void)log; }
+void plat_mem_map_report(uint64_t guest_limit, void (*log)(const char *line)) { (void)guest_limit, (void)log; }

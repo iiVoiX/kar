@@ -1209,7 +1209,7 @@ static void ov_font_size(Cpu *c) {
 // font's address in pl shared memory, +0x10 its size. The fonts are console system data, not in the game's RomFS.
 // KAR_BUILTIN_FONTS=<dir> (default "fonts") serves <dir>/<dump name>.ttf (the user's own, see builtin_font_path), then
 // <dir>/<type>.ttf or .otf; otherwise a font already installed in
-// Windows stands in (%WINDIR%/Fonts/segoeui.ttf, then arial.ttf), read in place and never copied or shipped. The stand-in
+// Windows stands in (%WINDIR%/Fonts/segoeui.ttf, then arial.ttf; elsewhere Noto or DejaVu Sans), read in place and never copied or shipped. The stand-in
 // has no CJK glyphs, and whether the game wants a plain sfnt (as here) or an obfuscated one is unverified.
 #define BUILTIN_FONT_TYPES 6
 static struct { PlatMutex lock; const uint8_t *data[BUILTIN_FONT_TYPES]; uint64_t size[BUILTIN_FONT_TYPES]; } builtin;
@@ -1239,6 +1239,18 @@ static int builtin_font_path(int64_t t, char *path, size_t n) {
             if (plat_file_exists(path)) return 1;
         }
     }
+#ifndef _WIN32
+    {   // Linux and macOS: a sans font the system ships stands in the same way (SteamOS has Noto Sans and DejaVu Sans)
+        static const char *const stand_in[] = {"/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                                               "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                                               "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                                               "/System/Library/Fonts/Supplemental/Arial.ttf"};
+        for (int i = 0; i < 4; i++) {
+            snprintf(path, n, "%s", stand_in[i]);
+            if (plat_file_exists(path)) return 1;
+        }
+    }
+#endif
     return 0;
 }
 
