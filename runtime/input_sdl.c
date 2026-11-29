@@ -122,11 +122,16 @@ static void cursor_apply(void) {
     if (!win) return;
     int want = focused && !(cur_rel & CUR_REL) && !cur_suspend && input_cursor_allowed() &&
                !(SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED);
-    if (want == captured) return;
+    static int refused = -1;   // the state the window system refused last (no relative mode under the Deck's X11)
+    if (want == captured || want == refused) return;
     if (!SDL_SetWindowRelativeMouseMode(win, want)) {
+        // Logged and not retried until the wanted state changes: retried on every call it flooded the log with
+        // hundreds of thousands of lines a minute.
         rt_log("input: relative mouse mode %s failed (%s)", want ? "on" : "off", SDL_GetError());
+        refused = want;
         return;
     }
+    refused = -1;
     plat_xchg32(&mouse_dx, 0);
     plat_xchg32(&mouse_dy, 0);
     rem_x = rem_y = 0;
