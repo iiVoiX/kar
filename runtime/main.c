@@ -179,7 +179,11 @@ static int fnc_k, fnc_nat;
 static volatile int32_t fnc_dumping;
 static void fnc_dump(uint64_t frame) {
     char path[96];
+#ifdef _WIN32
     snprintf(path, sizeof path, "E:/kirby/fncount_%llu.txt", (unsigned long long)frame);
+#else
+    snprintf(path, sizeof path, "fncount_%llu.txt", (unsigned long long)frame);   // the working directory
+#endif
     FILE *f = fopen(path, "w");
     if (!f) return;
     for (uint32_t i = 0; i < FNC_N; i++)
