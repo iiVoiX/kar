@@ -427,6 +427,9 @@ static void mem_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src, VkAccessF
 // texture array (169 M texels, 677 MB as RGBA8, on monsters2) does not need its whole RGBA8 copy as scratch.
 #define CHUNK_OUT (32ull << 20)
 
+static PlatMutex s_lock = PLAT_MUTEX_INIT;   // the shared scratch (vk_astc_record)
+static struct { VkCommandBuffer cb; VkBuffer buf; VmaAllocation alloc; VkDeviceSize size; } S;
+
 static VkDeviceSize region_out(const VkAstcRegion *r) { return (VkDeviceSize)r->w * r->h * r->slices * 4; }
 static VkDeviceSize region_in(const VkAstcRegion *r, uint32_t bw, uint32_t bh) {
     return (VkDeviceSize)((r->w + bw - 1) / bw) * ((r->h + bh - 1) / bh) * r->slices * 16;
@@ -475,14 +478,29 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    // One scratch per command buffer, grown when a texture needs more, instead of one per texture: each was freed only
+    // when the whole upload batch completed, and a race load on the Steam Deck (hundreds of ASTC textures in one
+    // batch) held about 4 GiB of them at once and lost the device (RELEASE_PLAN 16.8). The textures of one batch use
+    // the shared scratch one after another, ordered by the barrier below; a replaced one is freed with its batch.
     VkBuffer sb;
     VmaAllocation sa;
-    if (vmaCreateBuffer(c->vma, &bi, &aci, &sb, &sa, NULL) != VK_SUCCESS) {
-        if (plat_inc32(&n_fail) <= 16)
-            rt_log("vk: ASTC scratch buffer of %llu bytes failed: texture left undecoded",
-                   (unsigned long long)(cap_in + cap_out));
-        return 0;
+    int reused = 0;
+    plat_mutex_lock(&s_lock);
+    if (S.cb == cb && S.buf && S.size >= bi.size) {
+        sb = S.buf, sa = S.alloc, reused = 1;
+    } else {
+        if (S.buf && S.cb == cb && bi.size < S.size + S.size / 2) bi.size = S.size + S.size / 2;
+        if (vmaCreateBuffer(c->vma, &bi, &aci, &sb, &sa, NULL) != VK_SUCCESS) {
+            plat_mutex_unlock(&s_lock);
+            if (plat_inc32(&n_fail) <= 16)
+                rt_log("vk: ASTC scratch buffer of %llu bytes failed: texture left undecoded",
+                       (unsigned long long)(cap_in + cap_out));
+            return 0;
+        }
+        if (S.buf) vk_defer_buffer(S.buf, S.alloc);   // freed once the batch that used it completes
+        S.cb = cb, S.buf = sb, S.alloc = sa, S.size = bi.size;
     }
+    plat_mutex_unlock(&s_lock);
     plat_mutex_lock(&g_lock);
     int need_tab = !G.tab_uploaded;
     G.tab_uploaded = 1;
@@ -530,7 +548,7 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
             in += region_in(&rg[i1], bw, bh), out += region_out(&rg[i1]);
         }
         rec_crumb(cb, VK_CRUMB_ASTC, ++n_chunks);
-        if (chunks)   // the previous chunk's dispatches and image copy are done with the scratch
+        if (chunks || reused)   // the previous chunk's (or texture's) dispatches and image copy are done with the scratch
             mem_barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                         VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
                         VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -615,13 +633,16 @@ int vk_astc_record(VkCommandBuffer cb, VkBuffer src, VkDeviceSize src_size, cons
     }
     n_dispatch += (uint64_t)n;
     free(copies), free(bcp);
-    vk_defer_buffer(sb, sa);
     return 1;
 }
 
 void vk_astc_release(void) {
     VkCtx *c = vk_ctx();
     vk_astc_time_summary();
+    plat_mutex_lock(&s_lock);
+    if (c && S.buf) vmaDestroyBuffer(c->vma, S.buf, S.alloc);
+    memset(&S, 0, sizeof S);
+    plat_mutex_unlock(&s_lock);
     plat_mutex_lock(&t_lock);
     if (c && t_pool && t_dev == c->device) vkDestroyQueryPool(c->device, t_pool, NULL);
     t_pool = VK_NULL_HANDLE, t_dev = VK_NULL_HANDLE;
