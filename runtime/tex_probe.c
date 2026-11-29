@@ -369,6 +369,7 @@ static int test_import(pool_t *pool) {
         vk_mem_shadow_sync();
         vk_mem_gpu_pending(a + 0x31000, 0x1800);
         vk_mem_gpu_pending(a + 0x32000, 0x1800);
+        vk_mem_shadow_sync();   // the part carrying the two writes goes out: from here they block CPU copies
         memset(m + 0x30000, 0x22, 0x4000);
         vk_mem_resolve(a + 0x30000, 0x4000, &sp);
         vk_mem_shadow_sync();

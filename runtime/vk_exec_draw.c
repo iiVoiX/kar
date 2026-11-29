@@ -4822,6 +4822,27 @@ static int cs_skip_first(uint64_t serial) {
     return first;
 }
 
+// KAR_CS_BISECT=lo-hi (hex, diagnostic): only dispatches whose compute shader's first input-id byte is in range run;
+// with lo == hi the first ones log their shader key (shader-cache/<key>.spv), to narrow a GPU hang to one shader.
+static int cs_bisect_pass(VkExec *ex, const GfxShader *cs) {
+    static int lo = -1, hi = 255;
+    if (lo < 0) {
+        const char *e = getenv("KAR_CS_BISECT");
+        lo = 0;
+        if (e) sscanf(e, "%x-%x", &lo, &hi);
+    }
+    if (lo <= 0 && hi >= 255) return 1;
+    int b = gfx_shader_input_id(cs)[0];
+    if (b < lo || b > hi) return 0;
+    static int told;
+    if (lo == hi && told++ < 8) {
+        char k[65] = {0};
+        for (int i = 0; i < 32; i++) sprintf(k + 2 * i, "%02x", gfx_shader_key(cs)[i]);
+        rt_log("bisect: dispatch byte %#x cs %s program %llu", b, k, (unsigned long long)ex->prog->serial);
+    }
+    return 1;
+}
+
 static void op_dispatch(VkExec *ex, const p_dispatch *d) {
     if (d->x <= 0 || d->y <= 0 || d->z <= 0) return;
     static int skip = -1;   // DKB_SKIP_COMPUTE=1: drop every direct dispatch (bisecting GPU faults)
@@ -4840,6 +4861,7 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
                    (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
         return;
     }
+    if (!cs_bisect_pass(ex, cs)) return;   // KAR_CS_BISECT (diagnostic)
     uint64_t q1 = plat_now_ns();
     vk_rp_sub[0] += q1 - q0;
     const VkPipeInfo *info = NULL;
@@ -4889,6 +4911,7 @@ static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
                    (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED));
         return;
     }
+    if (!cs_bisect_pass(ex, cs)) return;   // KAR_CS_BISECT (diagnostic)
     uint64_t q1 = plat_now_ns();
     vk_rp_sub[0] += q1 - q0;
     const VkPipeInfo *info = NULL;

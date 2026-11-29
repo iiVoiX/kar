@@ -1347,7 +1347,7 @@ static int query_stamp(uint64_t lo, uint64_t hi, uint32_t g) {
 //   copies skip them: a page the CPU and the GPU both write keeps the GPU's bytes.
 // TOTK_SHADOW=1/0 forces the mode on or off; the default is on for Linux, off where importing is cheap (Windows, and
 // MoltenVK, which imports host memory without Linux's write-watch and page re-protection).
-typedef struct { uint64_t lo, hi; } SRange;
+typedef struct { uint64_t lo, hi; int sent; } SRange;   // sent: its submit has gone out (KAR_SHADOW_SENT)
 static PlatMutex shadow_lock = PLAT_MUTEX_INIT;   // after pool_lock; before gen_lock
 static PoolRec **stouch;                          // shadow_lock: pools resolved since the last sync
 static int nstouch, cstouch;
@@ -1377,6 +1377,10 @@ static int shadow_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
         return 0;
     }
     r->smap = info.pMappedData;
+    if (c->has_buffer_device_address) {   // as import_pool: shaders that reach guest memory by address (BDA) need it
+        VkBufferDeviceAddressInfo bdai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = r->buf};
+        r->bda = vkGetBufferDeviceAddress(c->device, &bdai);
+    }
     plat_mutex_lock(&gen_lock);
     r->sgen = gen_now;   // the copy below holds every write stamped so far; later stamps are copied again
     plat_mutex_unlock(&gen_lock);
@@ -1407,6 +1411,7 @@ static void shadow_forget(PoolRec *r) {
     plat_mutex_unlock(&shadow_lock);
 }
 
+static uint64_t sd_pend_calls, sd_wr_calls, sd_wr_bytes, sd_wr_nomatch, sd_wr_nopool, sd_blocked_bytes;   // KAR_SHADOW_DIAG
 static int shadow_range_cmp(const void *x, const void *y) {
     const SRange *a = x, *b = y;
     return a->lo < b->lo ? -1 : a->lo > b->lo ? 1 : a->hi < b->hi ? -1 : a->hi > b->hi;
@@ -1414,15 +1419,26 @@ static int shadow_range_cmp(const void *x, const void *y) {
 
 // shadow_lock held: the writeback list changes independently of the CPU's dirty-page queries. Build its union once
 // per change, so each copied range searches by address rather than scanning thousands of pending writes.
+// A GPU write is noted while its part is recorded (vk_mem_gpu_pending), and the part's own sync (vk_sync.c prologue)
+// runs after that. A write that has not gone out yet must not hold back the CPU's bytes in its range: the part's
+// shaders read them first. Blocking them handed Kirby Air Riders' compute shaders stale input (a buffer the CPU fills
+// and the same dispatch writes) and hung the GPU at its first submits (RELEASE_PLAN 16.8). So only writes whose submit
+// has gone out block; KAR_SHADOW_SENT=0 blocks every noted write as before.
+static int shadow_sent_mode(void) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("KAR_SHADOW_SENT") && *getenv("KAR_SHADOW_SENT") == '0');
+    return on;
+}
+
 static void shadow_blocked_update(void) {
     if (!spend_dirty) return;
     while (csblocked < nspend) grow((void **)&sblocked, &csblocked, sizeof *sblocked);
-    if (nspend) {
-        memcpy(sblocked, spend, (size_t)nspend * sizeof *spend);
-        qsort(sblocked, (size_t)nspend, sizeof *sblocked, shadow_range_cmp);
-    }
+    int m = 0;
+    for (int i = 0; i < nspend; i++)
+        if (!shadow_sent_mode() || spend[i].sent) sblocked[m++] = spend[i];
+    if (m) qsort(sblocked, (size_t)m, sizeof *sblocked, shadow_range_cmp);
     nsblocked = 0;
-    for (int i = 0; i < nspend; i++) {
+    for (int i = 0; i < m; i++) {
         SRange r = sblocked[i];
         if (nsblocked && r.lo <= sblocked[nsblocked - 1].hi) {
             if (r.hi > sblocked[nsblocked - 1].hi) sblocked[nsblocked - 1].hi = r.hi;
@@ -1444,6 +1460,10 @@ static void shadow_copy(PoolRec *r, uint64_t a, uint64_t b) {
             uint64_t end = sblocked[i].lo < b ? sblocked[i].lo : b;
             memcpy(r->smap + (a - r->import_lo), (const void *)(uintptr_t)a, end - a);
             s_copied += end - a;
+        }
+        {   // KAR_SHADOW_DIAG: CPU-written bytes held back by a pending GPU write
+            uint64_t bl = sblocked[i].lo > a ? sblocked[i].lo : a, bh = sblocked[i].hi < b ? sblocked[i].hi : b;
+            if (bh > bl) sd_blocked_bytes += bh - bl;
         }
         if (sblocked[i].hi >= b) return;
         if (sblocked[i].hi > a) a = sblocked[i].hi;
@@ -1504,7 +1524,19 @@ void vk_mem_shadow_sync(void) {
         for (int i = 0; i < nstouch; i++) shadow_sync_pool(stouch[i]), stouch[i]->stouched = 0;
         plat_mutex_unlock(&gen_lock);
         s_syncs += (uint64_t)nstouch;
+        static int diag = -1, told;
+        if (diag < 0) diag = getenv("KAR_SHADOW_DIAG") && *getenv("KAR_SHADOW_DIAG") == '1';
+        if (diag && told++ < 40)
+            rt_log("shadow diag: sync %d: %d pools, %d pending ranges, %d blocked; gpu_pending %llu, gpu_written %llu (%llu bytes, "
+                   "%llu unmatched, %llu outside a shadow pool), CPU bytes held back %llu", told, nstouch, nspend, nsblocked,
+                   (unsigned long long)sd_pend_calls, (unsigned long long)sd_wr_calls, (unsigned long long)sd_wr_bytes,
+                   (unsigned long long)sd_wr_nomatch, (unsigned long long)sd_wr_nopool,
+                   (unsigned long long)sd_blocked_bytes);
         nstouch = 0;
+    }
+    if (shadow_sent_mode() && nspend) {   // the writes recorded so far go out with this submit: they block from now on
+        for (int i = 0; i < nspend; i++) spend[i].sent = 1;
+        spend_dirty = 1;
     }
     s_ticks += qpc() - t0;
     plat_mutex_unlock(&shadow_lock);
@@ -1513,8 +1545,9 @@ void vk_mem_shadow_sync(void) {
 void vk_mem_gpu_pending(uint64_t addr, uint64_t size) {
     if (!shadow_on || !size) return;
     plat_mutex_lock(&shadow_lock);
+    sd_pend_calls++;
     if (nspend == cspend) grow((void **)&spend, &cspend, sizeof *spend);
-    spend[nspend++] = (SRange){addr, addr + size};
+    spend[nspend++] = (SRange){addr, addr + size, 0};
     spend_dirty = 1;
     plat_mutex_unlock(&shadow_lock);
 }
@@ -1538,8 +1571,12 @@ void vk_gpu_written(uint64_t addr, uint64_t size) {
                 }
             }
         }
+        sd_wr_calls++, sd_wr_bytes += size;
+        if (!(r && r->smap && addr >= r->import_lo && addr + size <= r->import_hi)) sd_wr_nopool++;
+        int hit = 0;
         for (int i = 0; i < nspend; i++)
-            if (spend[i].lo == addr && spend[i].hi == addr + size) { spend[i] = spend[--nspend], spend_dirty = 1; break; }
+            if (spend[i].lo == addr && spend[i].hi == addr + size) { spend[i] = spend[--nspend], spend_dirty = 1, hit = 1; break; }
+        if (!hit) sd_wr_nomatch++;
         plat_mutex_unlock(&shadow_lock);
         plat_mutex_unlock_shared(&pool_lock);
     }
