@@ -1369,7 +1369,24 @@ static int shadow_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
                                   .requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                   .preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT};
     VmaAllocationInfo info;
+    // Within the budget first: on the Steam Deck (RADV, one APU) the host heap's budget is 3 GiB, and the shadow copies
+    // alone are 2-2.5 GiB of it, so at the race load it ran over and the device was lost (RELEASE_PLAN 16.8). The
+    // device-local heap there is host-visible too and mostly idle: a pool that does not fit goes there (uncached, so
+    // the fence copy-backs read slower, but they are a small share).
+    ai.flags |= VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
     VkResult res = vmaCreateBuffer(c->vma, &bi, &ai, &r->buf, &r->salloc, &info);
+    if (res != VK_SUCCESS) {
+        ai.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        res = vmaCreateBuffer(c->vma, &bi, &ai, &r->buf, &r->salloc, &info);
+        static int told;
+        if (res == VK_SUCCESS && !told++)
+            rt_log("vk: shadow storage: the host heap is at its budget; further pools go to host-visible device memory");
+    }
+    if (res != VK_SUCCESS) {
+        ai.flags &= ~(VmaAllocationCreateFlags)VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;   // as before: past the budget
+        ai.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        res = vmaCreateBuffer(c->vma, &bi, &ai, &r->buf, &r->salloc, &info);
+    }
     if (res != VK_SUCCESS) {
         rt_log("vk: pool %#llx+%#llx: shadow allocation failed (%d)", (unsigned long long)addr, (unsigned long long)size,
                (int)res);
