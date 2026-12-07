@@ -321,6 +321,7 @@ static int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) 
 // that is released to the best waiter even when no thread confined to it wants it. Off by default: the confinement
 // is what the game asked for.
 static int g_borrow = -1;
+static uint64_t g_borrow_take, g_borrow_grant;   // times a thread used a core outside its mask, per sched window
 
 static int core_borrow(void) {
     if (g_borrow < 0) {
@@ -936,7 +937,10 @@ static struct DgRel g_dg_rel;   // TOTK_CORE_DIAG: the owner core_put is releasi
 static void core_grant(int c) {
     RtThread **bp = NULL;
     RtThread *b = core_pick(c, 0, &bp);
-    if (!b && core_borrow()) b = core_pick(c, 1, &bp);   // nobody confined to c waits: the core would idle (TOTK_CORE_BORROW)
+    if (!b && core_borrow()) {   // nobody confined to c waits: the core would idle while others wait
+        b = core_pick(c, 1, &bp);
+        if (b) g_borrow_grant++;
+    }
     if (!b) return;
     *bp = b->cnext;
     b->cnext = NULL;
@@ -1039,9 +1043,11 @@ static void core_take(RtThread *t) {
     int c = t->core >= 0 && t->core < NCORE && core_allowed(t, t->core) && !g_core_owner[t->core] ? t->core : -1;
     for (int i = 0; c < 0 && i < NCORE; i++)
         if (core_allowed(t, i) && !g_core_owner[i]) c = i;
-    if (c < 0 && core_borrow())   // confined to cores that are all held: a free core elsewhere keeps the thread running
+    if (c < 0 && core_borrow()) {   // confined to cores that are all held: a free core elsewhere keeps it running
         for (int i = 0; i < NCORE; i++)
             if (!g_core_owner[i]) { c = i; break; }
+        if (c >= 0) g_borrow_take++;
+    }
     if (c >= 0) {
         t->cur_core = c;
         g_core_owner[c] = t;
@@ -1485,6 +1491,7 @@ void kern_sched_report(uint64_t frame) {
     }
     uint64_t pre_stale = g_pre_stale, pre_req = g_pre_req, pre_n = g_pre_n, pre_ns = g_pre_ns, pre_max = g_pre_max;
     uint64_t sc = g_sync_calls, sb = g_sync_blocks;
+    uint64_t bw_take = g_borrow_take, bw_grant = g_borrow_grant;
     for (RtThread *t = g_all; t; t = t->all) {
         memset(t->st_ns, 0, sizeof t->st_ns);
         t->nblk = t->npre = 0;
@@ -1495,13 +1502,16 @@ void kern_sched_report(uint64_t frame) {
     memset(g_mw, 0, sizeof g_mw);
     g_pre_req = g_pre_n = g_pre_ns = g_pre_max = g_pre_stale = 0;
     g_sync_calls = g_sync_blocks = 0;
+    g_borrow_take = g_borrow_grant = 0;
     unlock();
     if (!span) return;
     rt_log("sched: frame %llu: %.2f s, cores busy %.2f of %d, core wait %.2f thread-s, preempt req %llu released %llu "
-           "avg %.2f ms max %.2f ms, WaitSynchronization %llu calls %llu blocks, stale preempt %llu%s",
+           "avg %.2f ms max %.2f ms, WaitSynchronization %llu calls %llu blocks, stale preempt %llu, borrowed %llu+%llu%s",
            (unsigned long long)frame, span / 1e9, (double)all_run / span, NCORE, all_core / 1e9,
            (unsigned long long)pre_req, (unsigned long long)pre_n, pre_n ? pre_ns / 1e6 / pre_n : 0.0, pre_max / 1e6,
-           (unsigned long long)sc, (unsigned long long)sb, (unsigned long long)pre_stale, self ? "" : " (render thread is not a guest thread)");
+           (unsigned long long)sc, (unsigned long long)sb, (unsigned long long)pre_stale,
+           (unsigned long long)bw_take, (unsigned long long)bw_grant,
+           self ? "" : " (render thread is not a guest thread)");
     for (int i = 0; i < nr; i++) {
         Row *r = &rows[i];
         char d[128], s[256];
