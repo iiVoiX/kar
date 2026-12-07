@@ -314,6 +314,42 @@ static int cores_enabled(void) {
 
 static int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) & 1); }
 
+// A thread created for one core is confined to it: kern_svc CreateThread takes w5 as the core and thr_new sets the
+// mask to 1 << core. Kirby creates several race threads on core 5, so on the Deck all three busy threads shared that
+// one virtual core while cores 0-4 stayed idle (2026-11-29 15:30 sched: 1.13 of 6 cores busy, 5.66 thread-s of core
+// wait per 11 s). TOTK_CORE_BORROW=1 lets such a thread take any free core when its own are held, and gives a core
+// that is released to the best waiter even when no thread confined to it wants it. Off by default: the confinement
+// is what the game asked for.
+static int g_borrow = -1;
+
+static int core_borrow(void) {
+    if (g_borrow < 0) {
+        g_borrow = cfg_bool("TOTK_CORE_BORROW");
+        if (g_borrow)
+            rt_log("kernel: a thread may take a virtual core outside its mask (TOTK_CORE_BORROW); for experiments");
+    }
+    return g_borrow;
+}
+
+static int prio_of(const RtThread *t);   // defined with the priority inheritance below
+
+// The best waiter for core c (a lower priority number wins, ties by arrival), or with `any` the best waiting thread
+// wherever it is confined. *slot receives the list link it is reached through, for core_grant to unlink it.
+static RtThread *core_pick(int c, int any, RtThread ***slot) {
+    RtThread *b = NULL;
+    int bpri = 0;
+    for (RtThread **p = &g_core_wait; *p; p = &(*p)->cnext) {
+        if (!any && !core_allowed(*p, c)) continue;
+        int pr = prio_of(*p);
+        if (!b || pr < bpri || (pr == bpri && (*p)->cseq < b->cseq)) {
+            b = *p;
+            *slot = p;
+            bpri = pr;
+        }
+    }
+    return b;
+}
+
 // ---- asynchronous preemption (TOTK_ASYNC_PREEMPT, on unless 0)
 // Adapted from MacNativeGames games/totk/runtime/threads.c @ 33e8fa8 (8bf0893, PR #488; MIT, Copyright (c) 2026
 // MacNativeGames contributors): Horizon gives a core to a strictly better thread the moment that thread is ready.
@@ -898,17 +934,9 @@ static void core_count(void) {
 static struct DgRel g_dg_rel;   // TOTK_CORE_DIAG: the owner core_put is releasing, for core_grant
 
 static void core_grant(int c) {
-    RtThread *b = NULL, **bp = NULL;
-    int bpri = 0;
-    for (RtThread **p = &g_core_wait; *p; p = &(*p)->cnext) {
-        if (!core_allowed(*p, c)) continue;
-        int pr = prio_of(*p);
-        if (!b || pr < bpri || (pr == bpri && (*p)->cseq < b->cseq)) {
-            b = *p;
-            bp = p;
-            bpri = pr;
-        }
-    }
+    RtThread **bp = NULL;
+    RtThread *b = core_pick(c, 0, &bp);
+    if (!b && core_borrow()) b = core_pick(c, 1, &bp);   // nobody confined to c waits: the core would idle (TOTK_CORE_BORROW)
     if (!b) return;
     *bp = b->cnext;
     b->cnext = NULL;
@@ -1011,6 +1039,9 @@ static void core_take(RtThread *t) {
     int c = t->core >= 0 && t->core < NCORE && core_allowed(t, t->core) && !g_core_owner[t->core] ? t->core : -1;
     for (int i = 0; c < 0 && i < NCORE; i++)
         if (core_allowed(t, i) && !g_core_owner[i]) c = i;
+    if (c < 0 && core_borrow())   // confined to cores that are all held: a free core elsewhere keeps the thread running
+        for (int i = 0; i < NCORE; i++)
+            if (!g_core_owner[i]) { c = i; break; }
     if (c >= 0) {
         t->cur_core = c;
         g_core_owner[c] = t;
