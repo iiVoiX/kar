@@ -240,9 +240,11 @@ int cfg_load(const char *path) {
 // romfs-patches-1280x800 overlay the HUD's);
 // fullscreen and vsync, as gamescope composes Game Mode; 60 fps, measured stable in the race on the Deck
 // (t60.err: 60.0 fps mean in the race window, no frame over 50 ms) and a divisor of the panel's 60/120 Hz modes.
+// Core borrowing on: guest threads may take a free core outside their mask (cb60, Deck race: frames over 25 ms
+// 471 -> 146, none over 50 ms, mean fps unchanged).
 static const struct { const char *key, *value; } DECK[] = {
     {"FULLSCREEN", "1"}, {"WINDOW_SIZE", "1280x800"}, {"OUTPUT_RES", "1280x800"}, {"RENDER_SCALE", "game"},
-    {"VK_PRESENT", "fifo"}, {"FPS_LIMIT", "60"},
+    {"VK_PRESENT", "fifo"}, {"FPS_LIMIT", "60"}, {"CORE_BORROW", "1"},
 };
 static int profile = -1;   // 0 none, 1 Steam Deck
 
