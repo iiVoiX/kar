@@ -1022,7 +1022,14 @@ void vk_mem_census(uint64_t frame) {
         uint32_t pu[4];
         vk_pipeline_usage(pu);
         rt_log("mem:   pipelines: compute %u built, %u used; graphics %u built, %u used", pu[0], pu[1], pu[2], pu[3]);
-        if (getenv("KAR_MEM_MAP") && *getenv("KAR_MEM_MAP") == '1') plat_mem_map_report(RT_ADDRESS_LIMIT, mem_map_line);
+        if (getenv("KAR_MEM_MAP") && *getenv("KAR_MEM_MAP") == '1') {
+            extern void mem_heap_used(uint64_t *written, uint64_t *committed);
+            uint64_t hw, hc;
+            mem_heap_used(&hw, &hc);
+            rt_log("mem:   guest heap: %.1f MiB committed, %.1f MiB written by the game (%.0f%%) - the rest is decommit headroom",
+                   hc / 1048576.0, hw / 1048576.0, hc ? 100.0 * hw / hc : 0.0);
+            plat_mem_map_report(RT_ADDRESS_LIMIT, mem_map_line);
+        }
     }
     // How many imported pools the GPU has resolved at least once: the rest paid the import (about 20 ms of driver time
     // each on NVIDIA, whatever the size) for memory that only the CPU touched.

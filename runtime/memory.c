@@ -353,6 +353,25 @@ uint64_t mem_written_peek(uint64_t addr, uint64_t size, uint64_t *pages, uint64_
     return written_pages(addr, size, pages, max, 0);
 }
 
+// 16.9 lazy heap commit: how much of the committed game heap the game has actually written to. The write-watch bits
+// (GetWriteWatch, not reset) say which pages the CPU touched; pages never written are decommit headroom (a later write
+// faults them back in). Chunked so a multi-GiB heap needs no page-sized buffer. Called from the census (KAR_MEM_MAP).
+void mem_heap_used(uint64_t *written, uint64_t *committed) {
+    uint64_t hs = heap_size;
+    *committed = hs;
+    if (!hs) { *written = 0; return; }
+    const uint64_t chunk = 8 * 1024 * 1024;   // 8 MiB = 2048 pages per GetWriteWatch call
+    uint64_t pages[2048];
+    uint64_t w = 0;
+    for (uint64_t off = 0; off < hs; off += chunk) {
+        uint64_t n = hs - off < chunk ? hs - off : chunk;
+        uint64_t got = written_pages(L.heap.base + off, n, pages, n / PAGE, 0);
+        if (got == UINT64_MAX) break;   // uncommitted or not watched: report what we have so far
+        w += got;
+    }
+    *written = w * PAGE;
+}
+
 static uint64_t image_bytes(void) {
     uint64_t n = 0;
     for (int i = 0; i < ldr_count(); i++) n += ldr_module(i)->size;
