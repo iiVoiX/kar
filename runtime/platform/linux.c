@@ -1671,7 +1671,109 @@ void plat_text_draw(uint8_t *rgba, int w, int h, int x, int y, int px, uint32_t 
     (void)rgba, (void)w, (void)h, (void)x, (void)y, (void)px, (void)rgb, (void)utf8, (void)center;
 }
 
-// Kirby diagnostics that only win32.c implements (KAR_WATCH_WRITE, the thread CPU and memory map reports): no-ops here.
+// Kirby diagnostics that only win32.c implements (KAR_WATCH_WRITE, the thread CPU report): no-ops here.
 void plat_diag_watch_write(uint64_t lo, uint64_t len) { (void)lo, (void)len; }
 void plat_thread_cpu_report(void (*log)(const char *line)) { (void)log; }
-void plat_mem_map_report(uint64_t guest_limit, void (*log)(const char *line)) { (void)guest_limit, (void)log; }
+
+// 16.9 RAM breakdown for the census (KAR_MEM_MAP): where the resident memory is. Windows' plat_mem_map_report walks
+// VirtualQuery and sorts committed regions; Linux has no commit distinction, so this reads /proc/self/smaps and sorts
+// resident (Rss) memory instead: guest (below the 512 GiB reservation window), file-backed (libraries, the exe) and
+// anonymous (driver arenas, malloc, stacks). The guest reservation itself is PROT_NONE and holds no resident pages
+// until it is committed, so guest Rss is the committed-and-touched guest memory.
+void plat_mem_map_report(uint64_t guest_limit, void (*log)(const char *line)) {
+    FILE *f = fopen("/proc/self/smaps", "r");
+    if (!f) {
+        log("mem map: /proc/self/smaps unreadable");
+        return;
+    }
+    char line[512];
+    uint64_t guest_rss = 0, file_rss = 0, anon_rss = 0;
+    struct region { uint64_t start, end, rss; char name[72]; } top[12];
+    memset(top, 0, sizeof top);
+    int nt = 0;
+    // The region being read.
+    uint64_t start = 0, end = 0, rss = 0;
+    char name[72];
+    int kind = 0;   // 1 guest, 2 file-backed, 3 anonymous
+    int in = 0;
+    name[0] = 0;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long long s, e;
+        char perms[8];
+        if (sscanf(line, "%llx-%llx %7s", &s, &e, perms) == 3) {
+            // A region header: flush the previous one, start a new one.
+            if (in && rss) {
+                if (kind == 1) guest_rss += rss;
+                else if (kind == 2) file_rss += rss;
+                else anon_rss += rss;
+                if (nt < 12) {
+                    top[nt].start = start, top[nt].end = end, top[nt].rss = rss;
+                    strcpy(top[nt].name, name);
+                    nt++;
+                } else {
+                    int m = 0;
+                    for (int k = 1; k < 12; k++) if (top[k].rss < top[m].rss) m = k;
+                    if (rss > top[m].rss) {
+                        top[m].start = start, top[m].end = end, top[m].rss = rss;
+                        strcpy(top[m].name, name);
+                    }
+                }
+            }
+            start = s, end = e, rss = 0, name[0] = 0;
+            // The pathname (if any) follows the inode field; it is the only part that can hold '/' or a '[' name.
+            char *nm = strchr(line, '/');
+            if (!nm) nm = strchr(line, '[');
+            if (nm) {
+                strncpy(name, nm, sizeof name - 1);
+                name[sizeof name - 1] = 0;
+                char *nl = strchr(name, '\n');
+                if (nl) *nl = 0;
+                int len = (int)strlen(name);
+                while (len > 0 && name[len - 1] == ' ') name[--len] = 0;
+            }
+            kind = s < guest_limit ? 1 : (name[0] == '/' ? 2 : 3);
+            in = 1;
+        } else if (in && !strncmp(line, "Rss:", 4)) {
+            unsigned long long kb;
+            if (sscanf(line, "Rss: %llu kB", &kb) == 1) rss = kb << 10;
+        }
+    }
+    if (in && rss) {
+        if (kind == 1) guest_rss += rss;
+        else if (kind == 2) file_rss += rss;
+        else anon_rss += rss;
+        if (nt < 12) {
+            top[nt].start = start, top[nt].end = end, top[nt].rss = rss;
+            strcpy(top[nt].name, name);
+            nt++;
+        } else {
+            int m = 0;
+            for (int k = 1; k < 12; k++) if (top[k].rss < top[m].rss) m = k;
+            if (rss > top[m].rss) {
+                top[m].start = start, top[m].end = end, top[m].rss = rss;
+                strcpy(top[m].name, name);
+            }
+        }
+    }
+    fclose(f);
+    // Sort the top list by resident size, descending.
+    for (int i = 1; i < nt; i++)
+        for (int j = i; j > 0 && top[j].rss > top[j - 1].rss; j--) {
+            struct region t = top[j];
+            top[j] = top[j - 1];
+            top[j - 1] = t;
+        }
+    char out[256];
+    uint64_t total = guest_rss + file_rss + anon_rss;
+    snprintf(out, sizeof out, "mem map: resident Rss %.1f MiB total: guest %.1f MiB, file-backed %.1f MiB, "
+             "anonymous %.1f MiB (driver, malloc, stacks)", total / 1048576.0, guest_rss / 1048576.0,
+             file_rss / 1048576.0, anon_rss / 1048576.0);
+    log(out);
+    for (int i = 0; i < nt; i++) {
+        if (!top[i].rss) break;
+        const char *what = top[i].start < guest_limit ? "guest" : (top[i].name[0] ? top[i].name : "anonymous");
+        snprintf(out, sizeof out, "mem map:   %#llx-%#llx: %.1f MiB resident, %s", (unsigned long long)top[i].start,
+                 (unsigned long long)top[i].end, top[i].rss / 1048576.0, what);
+        log(out);
+    }
+}

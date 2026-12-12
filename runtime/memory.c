@@ -75,6 +75,7 @@ static RtGuestLayout L;
 static uint64_t mods_lo, mods_hi;   // fixed module window
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static uint64_t heap_size, alias_bytes;
+static uint64_t alias_lo = UINT64_MAX, alias_hi;   // page-index bounds of every mapped alias page (census walk, 16.9a)
 static uint8_t *alias_pages;        // 1 per mapped 4 KiB page of the alias region
 typedef struct { uint64_t dst, src, size; } StackMap;
 static StackMap stack_maps[MAX_STACK_MAPS];
@@ -353,21 +354,32 @@ uint64_t mem_written_peek(uint64_t addr, uint64_t size, uint64_t *pages, uint64_
     return written_pages(addr, size, pages, max, 0);
 }
 
-// 16.9 lazy heap commit: how much of the committed game heap the game has actually written to. The write-watch bits
-// (GetWriteWatch, not reset) say which pages the CPU touched; pages never written are decommit headroom (a later write
-// faults them back in). Chunked so a multi-GiB heap needs no page-sized buffer. Called from the census (KAR_MEM_MAP).
+// 16.9 lazy heap commit: how much of the committed game heap the game has actually written to. The game heap is the
+// pool the game maps into the alias region with MapPhysicalMemory (0x2C), not the SetHeapSize block: Kirby never calls
+// SetHeapSize, so heap_size is 0 and measuring that block reports nothing (mem_census3). alias_bytes is the mapped
+// (committed) pool bytes. The write-watch bits (peeked, not reset) say which of those pages the CPU touched; pages
+// never written are decommit headroom (a later write faults them back in). Walks the mapped alias pages (alias_pages
+// bitmap, bounded by alias_lo..alias_hi, the widest range ever mapped) in chunks so a multi-GiB heap needs no
+// page-sized buffer. The mirror sync consumes some write-watch bits on pool ranges, so "written" can be an undercount;
+// it is still the right place to look for decommit headroom. Called from the census (KAR_MEM_MAP).
 void mem_heap_used(uint64_t *written, uint64_t *committed) {
-    uint64_t hs = heap_size;
-    *committed = hs;
-    if (!hs) { *written = 0; return; }
-    const uint64_t chunk = 8 * 1024 * 1024;   // 8 MiB = 2048 pages per GetWriteWatch call
+    *committed = alias_bytes;
+    if (!alias_bytes || alias_lo == UINT64_MAX) { *written = 0; return; }
+    const uint64_t chunk = 2048;   // pages per write-watch query (8 MiB)
     uint64_t pages[2048];
     uint64_t w = 0;
-    for (uint64_t off = 0; off < hs; off += chunk) {
-        uint64_t n = hs - off < chunk ? hs - off : chunk;
-        uint64_t got = written_pages(L.heap.base + off, n, pages, n / PAGE, 0);
-        if (got == UINT64_MAX) break;   // uncommitted or not watched: report what we have so far
-        w += got;
+    for (uint64_t i = alias_lo, hi = alias_hi; i < hi;) {
+        while (i < hi && !alias_pages[i]) i++;   // skip unmapped pages inside the widest mapped range
+        if (i >= hi) break;
+        uint64_t j = i;
+        while (j < hi && alias_pages[j]) j++;    // one run of mapped pages [i, j)
+        for (uint64_t k = i; k < j; k += chunk) {
+            uint64_t n = j - k < chunk ? j - k : chunk;
+            uint64_t got = written_pages(L.alias.base + k * PAGE, n * PAGE, pages, n, 0);
+            if (got == UINT64_MAX) break;   // uncommitted or not watched: report what we have so far
+            w += got;
+        }
+        i = j;
     }
     *written = w * PAGE;
 }
@@ -566,6 +578,8 @@ static uint32_t alias_map(int unmap, uint64_t a, uint64_t n) {
         }
         alias_runs(first, count, 0, 1);
         alias_bytes += fresh * PAGE;
+        if (first < alias_lo) alias_lo = first;
+        if (first + count > alias_hi) alias_hi = first + count;
     }
 out:
     plat_mutex_unlock(&lock);
